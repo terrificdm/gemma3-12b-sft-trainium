@@ -1,0 +1,18 @@
+gemma3-12b-sft-trainium
+Copyright 2026 terrificdm
+
+This repository contains code only. It does not include model weights or training data.
+
+- Gemma 3 model weights (google/gemma-3-12b-pt) are downloaded by the user from Hugging Face and are subject to the
+  Gemma Terms of Use (https://ai.google.dev/gemma/terms).
+- Training data: the United Nations Parallel Corpus v1.0 (English-Chinese, Moses format from OPUS,
+  https://opus.nlpl.eu/UNPC/corpus/version/UNPC), downloaded by scripts/prepare_data.py. The United Nations is the
+  source of the corpus; it is provided without warranty of any kind. Citation: Ziemski, M., Junczys-Dowmunt, M. and
+  Pouliquen, B. (2016), The United Nations Parallel Corpus v1.0, LREC 2016 (https://aclanthology.org/L16-1561/).
+- Evaluation: the WMT22 general-task test sets, downloaded by sacrebleu (https://github.com/mjpost/sacrebleu) from
+  https://github.com/wmt-conference/wmt22-news-systems.
+- scripts/prepare_data.py reimplements the Gemma 3 chat template, the single-turn truncation rule (infer_seqlen) and
+  the greedy knapsack packing of LLaMA-Factory (https://github.com/hiyouga/LLaMA-Factory, Apache-2.0), so that the
+  tokens and packs are identical to LLaMA-Factory's; scripts/llamafactory/ uses LLaMA-Factory itself (optional).
+- The trainer uses PyTorch, torch-neuronx (AWS Neuron SDK) and Hugging Face transformers; trainer/fused.py and
+  trainer/model.py re-express parts of the transformers Gemma 3 modeling code (Apache-2.0).
