@@ -9,7 +9,7 @@ import torch
 
 import trainer.tests.fp64_entry  # noqa: F401  (float64 RMSNorm for tight comparisons)
 from trainer.data import (attention_masks, load_export, pack_samples, packed_batch, padded_batch,
-                          step_loss_weights)
+                          qsplit_bias_masks, step_loss_weights, supervised_rows)
 from trainer.model import Gemma3ForSFT, decay_parameter_names, load_config
 from trainer.dist_utils import clip_grad_norm
 
@@ -53,6 +53,44 @@ def test_mask_rules_bruteforce():
             assert bool(m["sliding_attention"][0, 0, i, j]) == bool(same and j <= i and i - j < W)
     f = attention_masks(seg, W, torch.float32)
     assert (f["sliding_attention"] == 0).eq(m["sliding_attention"]).all()
+
+
+@pytest.mark.parametrize("L,W", [(12, 3), (13, None), (64, 1024), (64, 5)])
+def test_qsplit_bias_masks_match_bool_masks(L, W):
+    """--masks_on_device: both query halves of every layer type's mask, additive (0 / -inf) in the given dtype,
+    contiguous, element for element the bool masks of attention_masks."""
+    g = torch.Generator().manual_seed(L)
+    seg = torch.cumsum((torch.rand(3, L, generator=g) < 0.15).long(), dim=1)
+    ref = attention_masks(seg, W)
+    s = L // 2
+    for dtype in (torch.bfloat16, torch.float32, torch.float64):
+        got = qsplit_bias_masks(seg, W, dtype)
+        assert set(got) == set(ref)
+        for k, m in ref.items():
+            q = got[k]
+            assert q.shape == m.shape and q.lo.dtype == q.hi.dtype == dtype
+            assert q.lo.is_contiguous() and q.hi.is_contiguous()
+            assert q.lo.shape == (3, 1, s, s) and q.hi.shape == (3, 1, L - s, L)
+            for part, mb in ((q.lo, m[:, :, :s, :s]), (q.hi, m[:, :, s:, :])):
+                assert ((part == 0) == mb).all() and ((part == float("-inf")) == ~mb).all()
+
+
+def test_supervised_rows_permutation():
+    """--loss_supervised_only: per TP slice a full permutation, supervised positions first (both parts ascending),
+    its inverse, and the chunk count of the fullest slice (1 for a micro-batch without supervised positions)."""
+    y = torch.full((2, 12), -100)
+    y[0, [1, 2, 5]] = 7  # TP slice 0 (tokens 0-5): 3 supervised
+    y[0, [6, 7, 8, 9, 11]] = 3  # slice 1 (tokens 6-11): 5 supervised
+    y[1, 4] = 1  # slice 2 (12-17): 1; slice 3 (18-23): 0
+    lr = supervised_rows(y, tp=4, chunk=2)
+    flat = y.reshape(4, 6)
+    for r in range(4):
+        sup = [i for i in range(6) if flat[r, i] != -100]
+        assert lr.perm[r].tolist() == sup + [i for i in range(6) if i not in sup]
+        assert (lr.perm[r][lr.inv[r]] == torch.arange(6)).all()
+    assert lr.n_chunks == 3  # ceil(5 / 2)
+    assert supervised_rows(torch.full((2, 12), -100), 4, 2).n_chunks == 1
+    assert supervised_rows(torch.zeros((2, 12), dtype=torch.long), 4, 4).n_chunks == 2  # all supervised: ceil(6/4)
 
 
 def test_packing_order_and_positions(tiny):

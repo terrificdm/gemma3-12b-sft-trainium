@@ -8,6 +8,11 @@ All samples of the export are packed in file order into `pack_len`-token packs. 
   control    : the same packs without isolation (one causal mask over the whole pack, positions 0..pack_len-1)
 Pass: packed matches per_sample within the tolerances, and control differs clearly.
 
+--attn_path final runs the three passes with the attention of scripts/train.sh --config final: query-split SDPA with
+the forward cache, the additive masks built on the device, and the varlen attention backward (the NKI kernel on
+Neuron, its reference backward on the CPU), with the masks built as trainer.train builds them. The default is the
+trainer's default SDPA attention with bool masks.
+
     torchrun --nproc_per_node 64 -m trainer.isolation_check --model_dir ... --data ... --output_dir ...
 """
 
@@ -23,7 +28,8 @@ from pathlib import Path  # noqa: E402
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 
-from .data import Sample, attention_masks, load_export, pack_samples, packed_batch, padded_batch  # noqa: E402
+from .data import (Sample, attention_masks, load_export, pack_samples, packed_batch, padded_batch,  # noqa: E402
+                   qsplit_bias_masks)
 from .dist_utils import device_sync, init_distributed, make_mesh, sync_tp_replicated_grads  # noqa: E402
 from .model import build_model, is_tp_replicated, load_config, load_weights  # noqa: E402
 from .train import DTYPES, log, versions  # noqa: E402
@@ -46,6 +52,9 @@ def parse_args(argv=None):
     p.add_argument("--no_mixed_precision", action="store_true")
     p.add_argument("--attn", default="sdpa", choices=["sdpa", "eager"])
     p.add_argument("--no_act_ckpt", action="store_true")
+    p.add_argument("--attn_path", default="default", choices=["default", "final"],
+                   help="final: the attention of --config final (sdpa_qsplit with the forward cache, additive masks "
+                        "built on the device, the varlen attention backward); default: the default SDPA path")
     p.add_argument("--tol_loss_rel", type=float, default=5e-3, help="packed vs per_sample: max |rel diff| loss sum")
     p.add_argument("--tol_grad_rel", type=float, default=5e-2, help="packed vs per_sample: max ||dg|| / ||g||")
     p.add_argument("--min_grad_cos", type=float, default=0.999, help="packed vs per_sample: min cosine")
@@ -59,6 +68,8 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.attn_path == "final" and args.attn != "sdpa":
+        raise ValueError("--attn_path final needs --attn sdpa")
     device, _ = init_distributed(args.device, args.pg_timeout_min)
     world = dist.get_world_size()
     use_fsdp = not args.no_fsdp
@@ -71,10 +82,12 @@ def main(argv=None):
     compute_dtype = torch.bfloat16 if mixed else master_dtype
     acc_dtype = torch.float32 if device.type == "neuron" else master_dtype
     mask_dtype = torch.bool if args.attn == "sdpa" else compute_dtype
+    final_attn = args.attn_path == "final"
+    model_kw = dict(sdpa_qsplit=True, attn_recompute_cache=True, attn_bwd="varlen") if final_attn else {}
 
     config = load_config(args.model_dir, args.attn)
     model = build_model(config, mesh, master_dtype=master_dtype, mixed_precision=mixed, act_ckpt=not args.no_act_ckpt,
-                        loss_chunk=args.loss_chunk, use_fsdp=use_fsdp, device=device)
+                        loss_chunk=args.loss_chunk, use_fsdp=use_fsdp, device=device, **model_kw)
     load_weights(model, args.model_dir, mesh, use_fsdp, config)
     samples = load_export(args.data)
     if args.num_samples > 0:
@@ -93,13 +106,20 @@ def main(argv=None):
     per = math.ceil(per / args.micro_batch) * args.micro_batch
     my_samples = [samples[i] if i < len(samples) else dummy for i in range(dp_rank * per, (dp_rank + 1) * per)]
 
+    def masks_of(b):
+        if final_attn:  # as trainer.train with --masks_on_device 1 --attn_bwd varlen
+            from .varlen_attn import build_bounds, mask_pairs
+
+            bounds = build_bounds(b.segment_ids, config.sliding_window, compute_dtype)
+            qsplit = qsplit_bias_masks(b.segment_ids.to(device), config.sliding_window, compute_dtype)
+            return mask_pairs(qsplit, bounds, b.segment_ids)
+        return {k: v.to(device) for k, v in attention_masks(b.segment_ids, config.sliding_window, mask_dtype).items()}
+
     def run(batches):
         model.zero_grad(set_to_none=True)
         acc = torch.zeros(2, dtype=acc_dtype, device=device)
         for b in batches:
-            masks = attention_masks(b.segment_ids, config.sliding_window, mask_dtype)
-            out = model(input_ids=b.input_ids.to(device),
-                        attention_mask={k: v.to(device) for k, v in masks.items()},
+            out = model(input_ids=b.input_ids.to(device), attention_mask=masks_of(b),
                         position_ids=b.position_ids.to(device), shift_labels=b.shift_labels.to(device),
                         loss_weights=b.loss_weights.to(device=device, dtype=acc_dtype))
             (out[0] * dp).backward()  # weights are 1: out[0] is the loss sum; undo FSDP's mean over dp
@@ -163,7 +183,8 @@ def main(argv=None):
                                                        "control_factor", "control_min_loss_rel",
                                                        "control_min_grad_rel")},
         "timings_s": {"setup": t0 - T_START, "per_sample": t1 - t0, "packed": t2 - t1, "control": t3 - t2},
-        "world": world, "dp_shard": dp, "tp": tp, "compute_dtype": str(compute_dtype), "versions": versions(),
+        "world": world, "dp_shard": dp, "tp": tp, "compute_dtype": str(compute_dtype), "attn_path": args.attn_path,
+        "versions": versions(),
         "args": vars(args),
     }
     if dist.get_rank() == 0:

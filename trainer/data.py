@@ -150,8 +150,8 @@ def attention_masks(segment_ids: torch.Tensor, sliding_window: int | None, dtype
     which is what the HF `eager` attention expects.
     """
     L = segment_ids.shape[-1]
-    i = torch.arange(L).view(L, 1)
-    j = torch.arange(L).view(1, L)
+    i = torch.arange(L, device=segment_ids.device).view(L, 1)
+    j = torch.arange(L, device=segment_ids.device).view(1, L)
     same = segment_ids[:, None, :, None] == segment_ids[:, None, None, :]
     full = same & (j <= i)
     masks = {"full_attention": full}
@@ -161,6 +161,63 @@ def attention_masks(segment_ids: torch.Tensor, sliding_window: int | None, dtype
         neg = torch.finfo(dtype).min
         masks = {k: torch.zeros(m.shape, dtype=dtype).masked_fill(~m, neg) for k, m in masks.items()}
     return masks
+
+
+@dataclass
+class QSplitMask:
+    """--masks_on_device: one layer type's mask in the form the sdpa_qsplit attention passes to the SDPA op, built
+    once per micro-batch: the additive mask (0 = attend, -inf = masked, in the compute dtype; the conversion
+    F.scaled_dot_product_attention applies to a bool mask) of the two query halves, contiguous:
+    lo [B, 1, s, s] (queries [0, s) against keys [0, s)) and hi [B, 1, L - s, L], s = L // 2."""
+    lo: torch.Tensor
+    hi: torch.Tensor
+
+    @property
+    def shape(self):
+        """[B, 1, L, L] of the dense mask it stands for."""
+        B, _, s, _ = self.lo.shape
+        return torch.Size((B, 1, s + self.hi.shape[2], self.hi.shape[3]))
+
+    def to(self, device) -> "QSplitMask":
+        return QSplitMask(self.lo.to(device), self.hi.to(device))
+
+
+def qsplit_bias_masks(segment_ids: torch.Tensor, sliding_window: int | None, dtype: torch.dtype):
+    """attention_masks in the QSplitMask form, built on segment_ids.device: {"full_attention": QSplitMask, ...}."""
+    L = segment_ids.shape[-1]
+    s = L // 2
+    out = {}
+    for k, m in attention_masks(segment_ids, sliding_window).items():
+        zero = torch.zeros((), dtype=dtype, device=m.device)
+        neg = torch.full((), float("-inf"), dtype=dtype, device=m.device)
+        out[k] = QSplitMask(torch.where(m[:, :, :s, :s], zero, neg).contiguous(),
+                            torch.where(m[:, :, s:, :], zero, neg).contiguous())
+    return out
+
+
+@dataclass
+class LossRows:
+    """--loss_supervised_only: per TP rank r (its contiguous 1/tp slice of the flattened micro-batch) a permutation of
+    its local positions, supervised ones first (ascending), then the others (ascending); `inv` its inverse; `n_chunks`
+    = loss chunks needed to cover the supervised positions of the fullest TP rank (at least 1)."""
+    perm: torch.Tensor  # [tp, n] long
+    inv: torch.Tensor   # [tp, n] long
+    n_chunks: int
+
+    def to(self, device) -> "LossRows":
+        return LossRows(self.perm.to(device), self.inv.to(device), self.n_chunks)
+
+
+def supervised_rows(shift_labels: torch.Tensor, tp: int, chunk: int) -> LossRows:
+    """LossRows of a micro-batch's shift_labels [B, L] (CPU). Every shape stays fixed (a full permutation), so the
+    loss chunks keep their size; only the number of chunks run depends on the data."""
+    y = shift_labels.reshape(tp, -1)
+    n = y.shape[1]
+    sup = y != IGNORE
+    perm = torch.argsort((~sup).to(torch.int8), dim=1, stable=True)
+    inv = torch.argsort(perm, dim=1)
+    n_chunks = max(1, max(-(-int(c) // chunk) for c in sup.sum(dim=1)))
+    return LossRows(perm, inv, min(n_chunks, -(-n // chunk)))
 
 
 def step_loss_weights(step_samples: list[Sample], mode: str) -> list[float]:

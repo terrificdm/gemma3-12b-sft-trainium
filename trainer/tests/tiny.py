@@ -15,12 +15,13 @@ import torch
 VOCAB = 307
 
 
-def tiny_config(dtype=torch.float64, vocab=VOCAB):
+def tiny_config(dtype=torch.float64, vocab=VOCAB, query_pre_attn_scalar=16):
+    """query_pre_attn_scalar 256: the attention scale 1/16 of the 12B model (the --attn_bwd varlen tests)."""
     from transformers import Gemma3TextConfig
 
     return Gemma3TextConfig(
         vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8,
-        num_key_value_heads=4, head_dim=16, query_pre_attn_scalar=16, sliding_window=8,
+        num_key_value_heads=4, head_dim=16, query_pre_attn_scalar=query_pre_attn_scalar, sliding_window=8,
         layer_types=["sliding_attention", "full_attention", "sliding_attention", "sliding_attention"],
         rope_parameters={"full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
                          "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0}},
@@ -29,13 +30,14 @@ def tiny_config(dtype=torch.float64, vocab=VOCAB):
     )
 
 
-def make_checkpoint(out_dir, dtype=torch.float64, seed=0, max_shard_size="40KB", vocab=VOCAB):
+def make_checkpoint(out_dir, dtype=torch.float64, seed=0, max_shard_size="40KB", vocab=VOCAB,
+                    query_pre_attn_scalar=16):
     """Random weights (norm weights too, so every parameter matters), saved as a sharded safetensors checkpoint.
     `vocab` other than VOCAB: e.g. 308 for the vocab-parallel tests (divisible by tp 2 and 4)."""
     from transformers import Gemma3ForCausalLM
 
     torch.manual_seed(seed)
-    model = Gemma3ForCausalLM(tiny_config(dtype, vocab)).to(dtype)
+    model = Gemma3ForCausalLM(tiny_config(dtype, vocab, query_pre_attn_scalar)).to(dtype)
     with torch.no_grad():
         for name, p in model.named_parameters():
             std = 0.3 if "norm" in name else (0.2 if "embed" in name else 0.1)

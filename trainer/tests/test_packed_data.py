@@ -106,6 +106,13 @@ RUNS = {  # name: (nproc, args)
     "dp2_tp2_sample": (4, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_norm", "sample"]),
     "dp2_tp2_token_prefetch": (4, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_norm", "token",
                                    "--save_steps", 2, "--prefetch_batch", 1]),
+    "dp2_tp2_token_fbsync0": (4, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_norm", "token",
+                                  "--save_steps", 2, "--fb_sync", 0]),
+    "dp2_tp2_token_gcfreeze_ckskip": (4, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_norm",
+                                          "token", "--save_steps", 2, "--gc_mode", "freeze", "--act_ckpt_skip", 1]),
+    "dp2_tp2_token_qsplit_prefetch_mod": (4, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_norm",
+                                              "token", "--sdpa_qsplit", 1, "--prefetch_batch", 1,
+                                              "--masks_on_device", 1]),
 }
 
 
@@ -221,6 +228,51 @@ def test_prefetch_batch_is_bitwise_identical(runs):
             for k, t in u["batch"].items():
                 assert torch.equal(t, v["batch"][k]), (f.name, k)
     assert (b / "ckpt" / "step_2").is_dir()
+
+
+def test_fb_sync_0_is_bitwise_identical(runs):
+    """--fb_sync 0 (no device wait after the micro-batch loop): same loss, grads and params at every step."""
+    a, b = runs["dp2_tp2_token"], runs["dp2_tp2_token_fbsync0"]
+    ma, mb = read_metrics(a), read_metrics(b)
+    assert [r["step"] for r in mb] == [1, 2, 3]
+    for x, y in zip(ma, mb):
+        for key in ("loss", "loss_sum", "grad_norm", "clip_coef", "n_supervised_tokens", "data_cursor"):
+            assert x[key] == y[key], (x["step"], key)
+        for kind in ("grads", "params"):
+            assert max_rel(load(b / "dump" / f"{kind}_step{x['step']}.pt"),
+                           load(a / "dump" / f"{kind}_step{x['step']}.pt"))[0] == 0.0, (x["step"], kind)
+    assert json.loads((b / "summary.json").read_text())["args"]["fb_sync"] == 0
+
+
+def test_gc_freeze_and_act_ckpt_skip_are_bitwise_identical(runs):
+    """--gc_mode freeze (host garbage collector only) with --act_ckpt_skip 1 (the last decoder layer keeps its
+    activations instead of recomputing them in the backward): same loss, grads and params at every step."""
+    a, b = runs["dp2_tp2_token"], runs["dp2_tp2_token_gcfreeze_ckskip"]
+    ma, mb = read_metrics(a), read_metrics(b)
+    assert [r["step"] for r in mb] == [1, 2, 3]
+    for x, y in zip(ma, mb):
+        for key in ("loss", "loss_sum", "grad_norm", "clip_coef", "n_supervised_tokens", "data_cursor"):
+            assert x[key] == y[key], (x["step"], key)
+        for kind in ("grads", "params"):
+            assert max_rel(load(b / "dump" / f"{kind}_step{x['step']}.pt"),
+                           load(a / "dump" / f"{kind}_step{x['step']}.pt"))[0] == 0.0, (x["step"], kind)
+    args = json.loads((b / "summary.json").read_text())["args"]
+    assert args["gc_mode"] == "freeze" and args["act_ckpt_skip"] == 1
+
+
+def test_masks_on_device_with_prefetch_matches(runs):
+    """--sdpa_qsplit 1 --prefetch_batch 1 --masks_on_device 1 (masks built in the step from the segment ids, the
+    prefetch thread builds none): every step as the plain run within float64 rounding."""
+    a, b = runs["dp2_tp2_token"], runs["dp2_tp2_token_qsplit_prefetch_mod"]
+    ma, mb = read_metrics(a), read_metrics(b)
+    assert [r["step"] for r in mb] == [1, 2, 3]
+    for x, y in zip(ma, mb):
+        for key in ("n_supervised_tokens", "n_samples", "n_real_rows", "first_sample_id", "data_cursor"):
+            assert x[key] == y[key], (x["step"], key)
+        assert abs(x["loss"] - y["loss"]) < 1e-12 * x["loss"] and abs(x["grad_norm"] - y["grad_norm"]) < 1e-11 * x[
+            "grad_norm"]
+        assert max_rel(load(b / "dump" / f"grads_step{x['step']}.pt"),
+                       load(a / "dump" / f"grads_step{x['step']}.pt"))[0] < 1e-11
 
 
 def test_loss_modes_differ_on_packed_data(runs):

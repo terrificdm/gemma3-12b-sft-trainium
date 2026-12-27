@@ -212,3 +212,102 @@ def test_vocab_parallel_sequence_parallel_bf16_persistent_buffer(vp):
         assert abs(a["loss"] - b["loss"]) < 2e-2 * abs(a["loss"])
         assert abs(a["grad_norm"] - b["grad_norm"]) < 5e-2 * a["grad_norm"]
     assert hits == 2 * 2  # 2 steps x 2 micro-batches per DP group, one root reduce-scatter per backward
+
+
+# --- --loss_supervised_only 1 (with sequence_parallel + vocab_parallel) ----------------------------------------------
+
+LSO = [*SP_VP, "--loss_supervised_only", 1]
+
+
+def _assert_lso_active(log):
+    assert "loss_supervised_only: lm_head + cross-entropy only on the" in log.read_text()
+
+
+@pytest.mark.parametrize("name,nproc,tp,mb,norm,chunk", [
+    ("dp2_tp2", 4, 2, 2, "token", 12),  # 32 tokens per TP rank: up to 3 chunks of 12
+    ("dp2_tp4_mb4", 8, 4, 4, "token", 256),
+    ("dp4_tp2_mb1", 8, 2, 1, "sample", 5),  # 16 tokens per TP rank: up to 4 chunks of 5
+])
+def test_loss_supervised_only_matches_unsharded_fp64(vp, vp_refs, name, nproc, tp, mb, norm, chunk):
+    out = vp["root"] / f"lso_{name}_{norm}"
+    log = _run64(vp, f"lso_{name}_{norm}", nproc,
+                 ["--tp", tp, "--micro_batch", mb, "--no_mixed_precision", "--loss_norm", norm, "--loss_chunk", chunk,
+                  *LSO], out)
+    _assert_vp_active(log, tp)
+    _assert_sp_active(log, tp)
+    _assert_lso_active(log)
+    _compare(f"lso_{name}_{norm}", vp, vp_refs[norm], out, tol_grad=1e-11, tol_param=1e-9)
+
+
+def test_loss_supervised_only_packed_every_step_fp64(vp, packed):  # noqa: F811
+    """As test_vocab_parallel_sequence_parallel_packed_every_step_fp64 with --loss_supervised_only 1 (step 3: three
+    DP groups of dp4 hold only placeholders, i.e. one chunk without supervised positions)."""
+    common = ["--model_dir", vp["model64"], "--packed_data", packed["dir"], "--global_batch", G, "--max_steps", -1,
+              "--master_dtype", "fp64", "--loss_norm", "token"]
+    runs = {"ref": (1, ["--no_fsdp", "--micro_batch", 2]),
+            "lso_dp2_tp2_mb2": (4, ["--tp", 2, "--micro_batch", 2, "--no_mixed_precision", "--loss_chunk", 24, *LSO]),
+            "lso_dp4_tp2_mb1": (8, ["--tp", 2, "--micro_batch", 1, "--no_mixed_precision", "--loss_chunk", 16,
+                                    *LSO])}
+    dirs = {}
+    for name, (nproc, args) in runs.items():
+        d = dirs[name] = vp["root"] / f"lso_packed_{name}"
+        log = torchrun(f"lso_packed_{name}", nproc, "trainer.train",
+                       [*common, "--output_dir", d, "--dump_dir", d / "dump", *args], fp64_entry=True)
+        if name != "ref":
+            _assert_lso_active(log)
+    ma = read_metrics(dirs["ref"])
+    res = {}
+    for name in ("lso_dp2_tp2_mb2", "lso_dp4_tp2_mb1"):
+        mb = read_metrics(dirs[name])
+        assert [r["step"] for r in mb] == [1, 2, 3] and mb[2]["n_placeholder_rows"] == G - 1
+        for a, b in zip(ma, mb):
+            k = a["step"]
+            for key in ("n_supervised_tokens", "n_samples", "n_nonpad_tokens", "first_sample_id", "data_cursor"):
+                assert a[key] == b[key], (name, k, key)
+            res[f"{name}_step{k}"] = {
+                "loss_rel": abs(a["loss"] - b["loss"]) / a["loss"],
+                "gn_rel": abs(a["grad_norm"] - b["grad_norm"]) / a["grad_norm"],
+                "grad_rel": max_rel(load(dirs[name] / "dump" / f"grads_step{k}.pt"),
+                                    load(dirs["ref"] / "dump" / f"grads_step{k}.pt"))}
+    record("lso_packed_vs_unsharded", res)
+    print(res)
+    for k, r in res.items():
+        assert r["loss_rel"] < 1e-12 and r["gn_rel"] < 1e-11 and r["grad_rel"][0] < 1e-11, (k, r)
+
+
+# --- --compile_loss 1 (compiled cross-entropy element-wise regions) --------------------------------------------------
+
+CL = [*LSO, "--compile_loss", 1]
+
+
+@pytest.mark.parametrize("name,nproc,tp,mb,norm,chunk", [
+    ("dp2_tp2", 4, 2, 2, "token", 12),
+    ("dp4_tp2_mb1", 8, 2, 1, "sample", 5),
+])
+def test_compile_loss_matches_unsharded_fp64(vp, vp_refs, name, nproc, tp, mb, norm, chunk):
+    """aot_eager (Dynamo graphs of the FusedLoss functions) on SP + VP + --loss_supervised_only: float64 parity."""
+    out = vp["root"] / f"cl_{name}_{norm}"
+    log = _run64(vp, f"cl_{name}_{norm}", nproc,
+                 ["--tp", tp, "--micro_batch", mb, "--no_mixed_precision", "--loss_norm", norm, "--loss_chunk", chunk,
+                  *CL, "--compile_backend", "aot_eager"], out)
+    assert "compile_loss: vocab-parallel cross-entropy element-wise regions compiled (backend aot_eager)" in \
+        log.read_text()
+    _compare(f"cl_{name}_{norm}", vp, vp_refs[norm], out, tol_grad=1e-11, tol_param=1e-9)
+
+
+def test_compile_loss_eager_backend_bitwise(vp):
+    """FusedLoss functions uncompiled (backend eager) give the eager cross-entropy's numbers bitwise (fp64): loss,
+    grad norm and every parameter after 2 steps."""
+    dirs = {}
+    for name, extra in (("plain", LSO), ("fused", [*CL, "--compile_backend", "eager"])):
+        d = dirs[name] = vp["root"] / f"cl_bitwise_{name}"
+        _run64(vp, f"cl_bitwise_{name}", 4, ["--tp", 2, "--micro_batch", 2, "--no_mixed_precision", "--loss_norm",
+                                             "token", "--loss_chunk", 12, *extra], d)
+    ma, mb = read_metrics(dirs["plain"]), read_metrics(dirs["fused"])
+    assert len(ma) == len(mb) > 0
+    for x, y in zip(ma, mb):
+        assert x["loss"] == y["loss"] and x["grad_norm"] == y["grad_norm"], (x["step"], x, y)
+        k = x["step"]
+        for kind in ("grads", "params"):
+            assert max_rel(load(dirs["fused"] / "dump" / f"{kind}_step{k}.pt"),
+                           load(dirs["plain"] / "dump" / f"{kind}_step{k}.pt"))[0] == 0.0, (k, kind)

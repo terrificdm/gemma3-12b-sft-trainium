@@ -129,9 +129,54 @@ class _VocabParallelCE(torch.autograd.Function):
         return grad, None, None, None, None
 
 
-def _chunk_ce_vp(h, weight, y, w, softcap, v0, group, tp):
-    """_chunk_ce on this TP rank's vocab rows `weight` (see _VocabParallelCE); same [weighted_sum, plain_sum]."""
+class _VocabParallelCEFused(torch.autograd.Function):
+    """_VocabParallelCE on the lm_head output in its own dtype (the cast to at least float32 inside), with the
+    element-wise chains as trainer/fused.py FusedLoss regions: the same ops and values as the eager path's cast +
+    _VocabParallelCE (forward and the gradient of the uncast logits, the cast's backward included)."""
+
+    @staticmethod
+    def forward(ctx, logits, target, v0, group, tp, fused):
+        n, vl = logits.shape
+        lmax = fused.ce_amax(logits)
+        ex = fused.ce_exp(logits, lmax)
+        t = target - v0
+        local = (t >= 0) & (t < vl)
+        tl = torch.where(local, t, torch.zeros_like(t))
+        tgt = fused.ce_tgt(logits, tl, local, lmax.dtype)
+        stats = torch.stack([lmax, ex.sum(dim=-1), tgt])
+        allst = stats.new_empty(tp * 3 * n)
+        dist.all_gather_single(allst, stats.reshape(-1), group=group)
+        allst = allst.view(tp, 3, n)
+        m = allst[:, 0].amax(dim=0)
+        se = (allst[:, 1] * torch.exp(allst[:, 0] - m)).sum(dim=0)
+        valid = target != -100
+        zero = torch.zeros_like(m)
+        ce = torch.where(valid, torch.log(se) + m - allst[:, 2].sum(dim=0), zero)
+        coef = torch.where(valid, torch.exp(lmax - m) / se, zero)
+        ctx.save_for_backward(ex, coef, tl, (local & valid).to(ex.dtype))
+        ctx.fused, ctx.dtype = fused, logits.dtype
+        return ce
+
+    @staticmethod
+    def backward(ctx, g):
+        ex, coef, tl, hit = ctx.saved_tensors
+        gc = g * coef
+        grad = ctx.fused.ce_grad(ex, gc, ctx.dtype)
+        # the target column as the eager scatter_add computes it (ex * gc + (-g * hit)), then cast
+        col = (torch.gather(ex, 1, tl.unsqueeze(-1)).squeeze(-1) * gc + (-g * hit)).to(ctx.dtype)
+        grad.scatter_(1, tl.unsqueeze(-1), col.unsqueeze(-1))
+        return grad, None, None, None, None, None
+
+
+def _chunk_ce_vp(h, weight, y, w, softcap, v0, group, tp, fused=None):
+    """_chunk_ce on this TP rank's vocab rows `weight` (see _VocabParallelCE); same [weighted_sum, plain_sum].
+    fused (trainer.fused.FusedLoss, --compile_loss): the cast and _VocabParallelCE as _VocabParallelCEFused."""
     logits = F.linear(h, weight)
+    if fused is not None:
+        if softcap is not None:
+            raise ValueError("compile_loss: final_logit_softcapping is not supported")
+        ce = _VocabParallelCEFused.apply(logits, y, v0, group, tp, fused)
+        return torch.stack([(ce * w.to(ce.dtype)).sum(), ce.sum()])
     logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
     if softcap is not None:
         logits = torch.tanh(logits / softcap) * softcap
@@ -185,6 +230,20 @@ class _GatherTokensFp32Grad(_GatherTokens):
         out = acc.new_empty((acc.shape[0] // ctx.tp, *acc.shape[1:]))
         dist.reduce_scatter_single(out, acc, group=ctx.group)
         return out.to(g.dtype), None, None
+
+
+class _PermuteRows(torch.autograd.Function):
+    """x[perm] (rows) in forward; the gradient routed back with the inverse permutation (g[inv]): exact, no sums."""
+
+    @staticmethod
+    def forward(ctx, x, perm, inv):
+        ctx.save_for_backward(inv)
+        return x.index_select(0, perm)
+
+    @staticmethod
+    def backward(ctx, g):
+        (inv,) = ctx.saved_tensors
+        return g.index_select(0, inv), None, None
 
 
 class _SequenceParallel:
@@ -254,14 +313,23 @@ class Gemma3ForSFT(Gemma3ForCausalLM):
       weighted_sum = sum_t loss_weights[t] * CE_t  (the training objective; weights carry the normalization)
       plain_sum    = sum_t CE_t over supervised positions (for metrics)
     Parameter names are the HF ones, so checkpoints load and export without renaming.
+    loss_rows (trainer.data.LossRows, sequence_parallel + vocab_parallel only): every TP rank's positions are
+    permuted supervised-first (exact gradient routing back) and only the first loss_rows.n_chunks chunks are run;
+    the skipped positions are all unsupervised (CE 0, gradient 0), so the loss changes only in summation order.
     """
 
     loss_chunk = 256
     _sp = None  # _SequenceParallel when sequence parallel is on: the loss is then this TP rank's tokens' partial sum
     _vp = None  # VocabParallel(group, rank, size) of the TP mesh when the tied embedding is vocab-parallel
+    _attn_recompute_cache = False  # build_model(attn_recompute_cache=True): see trainer/attention.py
+    _loss_fused = None  # trainer.fused.FusedLoss with build_model(compile_loss=True) (vocab_parallel only)
 
-    def forward(self, input_ids, attention_mask, position_ids, shift_labels, loss_weights):
+    def forward(self, input_ids, attention_mask, position_ids, shift_labels, loss_weights, loss_rows=None):
         vp, sp = self._vp, self._sp
+        if self._attn_recompute_cache:  # a forward without backward must not leave cached attention outputs
+            from .attention import clear_recompute_cache
+
+            clear_recompute_cache(self)
         # vocab_parallel: this TP rank's vocab rows (FSDP-unsharded, compute dtype) for the lookup and the loss
         weight = self.lm_head.weight if vp is None else self.lm_head.weight.to_local()
         if sp is None:
@@ -293,21 +361,28 @@ class Gemma3ForSFT(Gemma3ForCausalLM):
             else:  # [tp, n]: row r = the tokens of TP rank r, the order of the all-gathered hidden chunks
                 y = shift_labels.reshape(sp.size, -1)
                 w = loss_weights.reshape(sp.size, -1)
+                if loss_rows is not None:  # supervised positions first on every TP rank (trainer.data.LossRows)
+                    h = _PermuteRows.apply(h, loss_rows.perm[sp.rank], loss_rows.inv[sp.rank])
+                    y = y.gather(1, loss_rows.perm)
+                    w = w.gather(1, loss_rows.perm)
+        if loss_rows is not None and (sp is None or vp is None):
+            raise ValueError("loss_rows needs sequence_parallel and vocab_parallel")
         if vp is not None and sp is None:
             h = _CopyToTP.apply(h, vp.group)
         softcap = self.config.final_logit_softcapping
         total = None
-        for s in range(0, h.shape[0], self.loss_chunk):
+        n_loss = h.shape[0] if loss_rows is None else loss_rows.n_chunks * self.loss_chunk
+        for s in range(0, n_loss, self.loss_chunk):
             e = s + self.loss_chunk
             if vp is None:
                 part = checkpoint(_chunk_ce, h[s:e], weight, y[s:e], w[s:e], softcap, use_reentrant=False)
             elif sp is None:
                 part = checkpoint(_chunk_ce_vp, h[s:e], weight, y[s:e], w[s:e], softcap, vp.rank * weight.shape[0],
-                                  vp.group, vp.size, use_reentrant=False)
+                                  vp.group, vp.size, self._loss_fused, use_reentrant=False)
             else:  # chunk s:e of every TP rank's tokens (tp x the chunk): every TP rank gets the full micro-batch loss
                 hc = _GatherTokensFp32Grad.apply(h[s:e], sp.group, sp.size)
                 part = checkpoint(_chunk_ce_vp, hc, weight, y[:, s:e].reshape(-1), w[:, s:e].reshape(-1), softcap,
-                                  vp.rank * weight.shape[0], vp.group, vp.size, use_reentrant=False)
+                                  vp.rank * weight.shape[0], vp.group, vp.size, self._loss_fused, use_reentrant=False)
             total = part if total is None else total + part
         return total
 
@@ -360,7 +435,8 @@ def decay_parameter_names(model) -> set[str]:
 def build_model(config, mesh, *, master_dtype, mixed_precision: bool, act_ckpt: bool, loss_chunk: int,
                 use_fsdp: bool, device, sequence_parallel: bool = False, compile_layers: tuple = (),
                 compile_backend: str = "neuron", vocab_parallel: bool = False, sdpa_qsplit: bool = False,
-                layer_reshard_keep: int = 0):
+                layer_reshard_keep: int = 0, attn_recompute_cache: bool = False, compile_loss: bool = False,
+                attn_bwd: str = "sdpa", act_ckpt_skip: int = 0):
     """Meta-device build -> TP -> FSDP2 -> empty tensors on `device`. Weights must be loaded afterwards.
 
     sequence_parallel: see the module docstring (needs FSDP and tp > 1).
@@ -370,7 +446,18 @@ def build_model(config, mesh, *, master_dtype, mixed_precision: bool, act_ckpt: 
     sdpa_qsplit: with attention "sdpa", run it in two query halves (trainer/attention.py sdpa_qsplit; same masks).
     layer_reshard_keep: the last layer_reshard_keep decoder layers keep their gathered params after forward
     (FSDP2 reshard_after_forward=False), so backward does not all-gather them again; 0 (default): every layer
-    reshards. Same values, only the collective schedule and memory change."""
+    reshards. Same values, only the collective schedule and memory change.
+    attn_recompute_cache: with sdpa_qsplit and activation checkpointing, the attention outputs of the forward are kept
+    for the checkpoint recompute (trainer/attention.py _CachedSDPA): same values, attention forward once per layer.
+    compile_loss: with vocab_parallel, the cross-entropy's element-wise chains as compiled regions (backend
+    compile_backend; trainer/fused.py FusedLoss, model._VocabParallelCEFused).
+    attn_bwd: "sdpa" (default) or "varlen" (needs sdpa_qsplit and attn_recompute_cache): the same SDPA forward, the
+    attention backward by the NKI varlen kernels from the cached full-row (out, lse) (trainer/varlen_attn.py; masks
+    from trainer.varlen_attn.mask_pairs).
+    act_ckpt_skip: with act_ckpt, the last act_ckpt_skip decoder layers are not checkpointed (they keep their
+    activations for backward instead of recomputing them; same ops, so the same values); 0 (default): every layer
+    checkpointed. With attn_recompute_cache their attention still runs through the cached node (same forward and
+    backward), the cached pair is simply never popped."""
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
     if sdpa_qsplit:
@@ -383,10 +470,32 @@ def build_model(config, mesh, *, master_dtype, mixed_precision: bool, act_ckpt: 
     with torch.device("meta"):
         model = Gemma3ForSFT._from_config(config, dtype=master_dtype)
     model.loss_chunk = loss_chunk
+    if attn_recompute_cache:
+        if not (sdpa_qsplit and act_ckpt):
+            raise ValueError("attn_recompute_cache needs sdpa_qsplit and activation checkpointing")
+        model._attn_recompute_cache = True
+        for layer in model.model.layers:
+            layer.self_attn.attn_recompute_cache = True
+            layer.self_attn._attn_cache = []
+            layer.self_attn._attn_bufs = []
+    if attn_bwd not in ("sdpa", "varlen"):
+        raise ValueError(f"attn_bwd {attn_bwd!r}")
+    if attn_bwd == "varlen":
+        if not (sdpa_qsplit and attn_recompute_cache):
+            raise ValueError("attn_bwd varlen needs sdpa_qsplit and attn_recompute_cache")
+        for layer in model.model.layers:
+            layer.self_attn.attn_bwd = "varlen"
     if model.lm_head.weight is not model.model.embed_tokens.weight:
         raise RuntimeError("expected tied embeddings (lm_head.weight is model.embed_tokens.weight)")
     if act_ckpt:
         model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        layers = model.model.layers
+        if not 0 <= act_ckpt_skip <= len(layers):
+            raise ValueError(f"act_ckpt_skip={act_ckpt_skip} not in [0, {len(layers)}]")
+        for layer in layers[len(layers) - act_ckpt_skip:]:
+            layer.gradient_checkpointing = False
+    elif act_ckpt_skip:
+        raise ValueError("act_ckpt_skip needs activation checkpointing")
     model.train()
 
     if sequence_parallel and (not use_fsdp or mesh["tp"].size() == 1):
@@ -440,6 +549,12 @@ def build_model(config, mesh, *, master_dtype, mixed_precision: bool, act_ckpt: 
         raise ValueError("layer_reshard_keep needs FSDP")
     elif mixed_precision:
         raise ValueError("mixed precision needs FSDP (use_fsdp=True); the unsharded path computes in master dtype")
+    if compile_loss:
+        if not vocab_parallel:
+            raise ValueError("compile_loss needs vocab_parallel")
+        from .fused import FusedLoss
+
+        model._loss_fused = FusedLoss(compile_backend)
     if compile_layers:  # after TP / FSDP: instance forwards on the final module classes; their hooks stay as they are
         from . import fused
 

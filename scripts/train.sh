@@ -45,7 +45,9 @@ case $CONFIG in
     ALLOC=kMaxSplitSizeBytes=16777216,kMediumSegmentSize=16777216
     TUNED=(--micro_batch 7 --root_rs_buffer persistent --sequence_parallel 1 --compile_layers norm2,qk,act2
            --adamw_impl foreach --loss_chunk 512 --vocab_parallel 1 --grad_post_impl foreach --sdpa_qsplit 1
-           --layer_reshard_keep 48 --prefetch_batch 1) ;;
+           --layer_reshard_keep 48 --prefetch_batch 1
+           --loss_supervised_only 1 --fb_sync 0 --attn_recompute_cache 1 --masks_on_device 1 --compile_loss 1
+           --attn_bwd varlen --gc_mode freeze --act_ckpt_skip 2) ;;
   baseline)
     ALLOC=""
     TUNED=(--micro_batch 1) ;;

@@ -264,6 +264,44 @@ def _norm2_forward(self, x):
     return self._fused.rms_norm2(x, self.weight, self.eps)
 
 
+# --- vocab-parallel cross-entropy (--compile_loss; trainer/model.py _VocabParallelCEFused) -----------------------
+# Element-wise chains of _VocabParallelCE on the lm_head output in its own dtype (bf16 in training), with the cast to
+# at least float32 inside the regions. The reductions whose order matters (sum of the exponentials) and the target
+# scatter stay eager; on the device each region equals the eager ops bitwise.
+
+
+def ce_amax(x):
+    """Row max of the logits after the cast (amax is exact in any order)."""
+    return x.to(torch.promote_types(x.dtype, torch.float32)).amax(dim=-1)
+
+
+def ce_exp(x, m):
+    """exp(logits - row max) in the max's dtype."""
+    return torch.exp(x.to(m.dtype) - m.unsqueeze(-1))
+
+
+def ce_tgt(x, tl, local, dtype: torch.dtype):
+    """The target logit (cast after the gather; exact) where the target is in this rank's rows, else 0."""
+    return torch.where(local, torch.gather(x, 1, tl.unsqueeze(-1)).squeeze(-1).to(dtype),
+                       torch.zeros((), dtype=dtype, device=x.device))
+
+
+def ce_grad(ex, gc, dtype: torch.dtype):
+    """Logits gradient ex * (g * coef) cast to the logits' dtype (the target column is written separately)."""
+    return (ex * gc.unsqueeze(-1)).to(dtype)
+
+
+class FusedLoss:
+    """The (compiled) cross-entropy functions; backend 'eager' runs them uncompiled."""
+
+    def __init__(self, backend: str):
+        self.backend = backend
+        for name, fn in {"ce_amax": ce_amax, "ce_exp": ce_exp, "ce_tgt": ce_tgt, "ce_grad": ce_grad}.items():
+            if backend != "eager":
+                fn = torch.compile(fn, backend=backend, dynamic=False, fullgraph=True)
+            setattr(self, name, fn)
+
+
 def parse_parts(spec: str) -> tuple[str, ...]:
     parts = tuple(p for p in (s.strip() for s in spec.split(",")) if p)
     bad = [p for p in parts if p not in PARTS]

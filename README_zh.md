@@ -34,11 +34,13 @@
 - **带样本隔离的 packing**：样本被打包进 2,048 token 的行；每个样本只看到自己（块对角因果掩码、位置从 0 重新开始、局部层
   1,024 token 滑动窗口），所以打包后的样本和单独训练该样本的结果一样。
 - **并行**：64 个 rank = 16 个 FSDP2 分片 x 4 个张量并行 rank，加上序列并行和按词表切分的 embedding / 损失；逐元素计算用
-  小块 `torch.compile`。详见 [docs/configuration.md](docs/configuration.md)。
-- **速度**（默认数据实测，见[结果](#结果)）：每步 6.96 秒，每秒 13,062 个监督 token，比不加调优选项的同一训练快 4.7 倍；
-  40 万条样本的一个 epoch 用时 18 分钟。
-- **检查**：与未切分的 float64 参考实现对比的 CPU 测试、设备上的样本隔离检查，以及与 LLaMA-Factory 预处理逐 token 对比
-  （[docs/correctness.md](docs/correctness.md)）。
+  小块 `torch.compile`。
+- **注意力反向 kernel**：自写的 NKI kernel 只在每个打包样本内部的 128 x 128 块上计算注意力反向（前向仍是 PyTorch SDPA）。
+  详见 [docs/configuration.md](docs/configuration.md)。
+- **速度**（默认数据实测，见[结果](#结果)）：每步 5.64 秒，每秒 16,480 个监督 token，比不加调优选项的同一训练快 5.8 倍；
+  40 万条样本的一个 epoch 用时 15 分钟。
+- **检查**：与未切分的 float64 参考实现对比的 CPU 测试，设备上的样本隔离检查和注意力反向 kernel 与 FP64 参考的对比，以及
+  与 LLaMA-Factory 预处理逐 token 对比（[docs/correctness.md](docs/correctness.md)）。
 
 ## 前提条件
 
@@ -134,8 +136,9 @@ python scripts/prepare_data.py compare $DATA_DIR/tokens $DATA_DIR/tokens_lf     
 ## 第 4 步：检查（可选）
 
 ```bash
-bash trainer/tests/run_cpu_tests.sh     # 88 个 CPU 测试，约 10 分钟
-bash scripts/isolation_check.sh         # 设备上的样本隔离检查，约 2 分钟；ISOLATION CHECK PASS
+bash trainer/tests/run_cpu_tests.sh     # 139 个 CPU 测试，约 16 分钟
+bash scripts/isolation_check.sh         # 设备上的样本隔离检查，约 1 分钟；ISOLATION CHECK PASS
+bash scripts/kernel_check.sh            # 注意力反向 kernel 与 FP64 对比，约 1 分钟；KERNEL CHECK PASS
 ```
 
 检查内容见 [docs/correctness.md](docs/correctness.md)。
@@ -149,7 +152,7 @@ tail -f $LOGS_DIR/run1.log | grep --line-buffered '] step '     # 每步一行
 
 | 选项 | 默认值 | 含义 |
 |---|---|---|
-| `--config final \| baseline` | `final` | 调优配置，或不加调优选项的同一训练 |
+| `--config final \| baseline` | `final` | 调优配置，或不加调优选项的同一训练；`-- --attn_bwd sdpa` 表示 `final` 配置改用 SDPA 的注意力反向，不用自写 kernel |
 | `--steps N` | `-1` | 优化器步数；`-1` = 一个 epoch（最后不满的一步用不带损失的空行补齐） |
 | `--export` | 关 | 把训练后的权重以 HF `Gemma3ForCausalLM` 格式写到 `$RUNS_DIR/<name>/hf` |
 | `--name`、`--data`、`--model`、`--cache` | | 运行名、打包数据、文本检查点、编译缓存目录 |
@@ -158,11 +161,11 @@ tail -f $LOGS_DIR/run1.log | grep --line-buffered '] step '     # 每步一行
 每步一行日志（是该步自己的损失，不是区间平均）：
 
 ```
-[02:57:31] step 105/105 loss 0.702759 (token mean 0.702759) grad_norm 0.852888 clip 1.0000 6.9s wall 6.94s peak/core 13.14 GiB
+[08:31:06] step 105/105 loss 0.704170 (token mean 0.704170) grad_norm 0.893809 clip 1.0000 5.6s wall 5.62s peak/core 15.67 GiB
 ```
 
 `$RUNS_DIR/<name>` 下的输出：`metrics.jsonl`（每步的损失、梯度范数、token 数、耗时）、`summary.json`、`report.md`（吞吐、
-步时间、设备内存）、`launch_info.txt`，加 `--export` 时还有 `hf/`。某个配置第一次运行时会编译计算图（在第一步里，约 74 秒）；
+步时间、设备内存）、`launch_info.txt`，加 `--export` 时还有 `hf/`。某个配置第一次运行时会编译计算图（在第一步里，约 84 秒）；
 之后的运行复用编译缓存。
 
 ## 第 6 步：评估
@@ -174,7 +177,7 @@ flock "$NEURON_LOCK" python scripts/eval_translation.py run --name base --model 
 python scripts/eval_translation.py report --out $E     # 表格在 $E/report.md，译文在 $E/<name>.json
 ```
 
-评估在 CPU 上运行（BF16，贪心解码，32 线程），使用与训练相同的提示词；默认参数下微调后模型约 12 分钟，基座模型约 18 分钟：
+评估在 CPU 上运行（BF16，贪心解码，32 线程），使用与训练相同的提示词；默认参数下微调后模型约 11 分钟，基座模型约 18 分钟：
 
 - **留出集**：训练语料中未进入训练样本的句对（`heldout.jsonl`）：teacher-forcing 损失和译文；
 - **WMT22** 通用任务英→中和中→英测试集，由 [sacrebleu](https://github.com/mjpost/sacrebleu) 下载（`--testset` 可填任何
@@ -193,13 +196,13 @@ python scripts/eval_translation.py report --out $E     # 表格在 $E/report.md�
 
 | | `--config final`（调优） | `--config baseline` |
 |---|---:|---:|
-| 每步时间中位数（秒） | 6.96 | 33.34 |
-| 监督 token/秒 | 13,062 | 2,793 |
-| 非填充 token/秒 | 32,126 | 6,896 |
-| 每个逻辑核的设备内存峰值（GiB，共 24） | 19.2 | 18.5 |
-| 一个 epoch（150 步，40 万条样本） | 17.7 分钟 | 约 83 分钟（按 20 步推算） |
+| 每步时间中位数（秒） | 5.64 | 32.86 |
+| 监督 token/秒 | 16,480 | 2,835 |
+| 非填充 token/秒 | 40,532 | 7,000 |
+| 每个逻辑核的设备内存峰值（GiB，共 24） | 20.6 | 18.5 |
+| 一个 epoch（150 步，40 万条样本） | 14.2 分钟 | 约 82 分钟（按 20 步推算） |
 
-在相同的第 6-20 步上，调优配置快 4.7 倍。某个配置第一次运行时，编译让第一步多出约 74 秒（空缓存 92 秒，有缓存 18 秒）。
+在相同的第 6-20 步上，调优配置快 5.8 倍。某个配置第一次运行时，编译让第一步多出约 84 秒（空缓存 99 秒，有缓存 15 秒）。
 同样数据的两次运行，每一步的损失和梯度范数逐位相同；一个全新 clone（重新准备数据、重新提取文本检查点）的结果也逐位相同。
 
 **翻译质量**：训练一个 epoch 后（`scripts/eval_translation.py`，贪心解码，每个测试集每个方向 100 句；留出集损失基于
@@ -208,7 +211,7 @@ python scripts/eval_translation.py report --out $E     # 表格在 $E/report.md�
 | 模型 | 留出集损失 | 留出集 英→中 | 留出集 中→英 | WMT22 英→中 | WMT22 中→英 |
 |---|---:|---:|---:|---:|---:|
 | 基座（`gemma-3-12b-pt` 文本模型） | 1.479 | 1.0 / 2.3 | 9.4 / 23.3 | 1.1 / 3.0 | 3.2 / 14.7 |
-| 微调一个 epoch 后 | 0.720 | 53.9 / 49.8 | 47.7 / 70.2 | 42.3 / 37.1 | 21.1 / 47.7 |
+| 微调一个 epoch 后 | 0.721 | 53.9 / 49.9 | 48.0 / 70.4 | 42.9 / 37.7 | 21.6 / 48.3 |
 
 表中是 BLEU / chrF（sacrebleu）。基座是预训练模型，用这个提示词时基本是在重复提示、一直生成到长度上限（400 句里只有 26 句停在
 `<end_of_turn>`）；微调后 400 句全部正常停止。训练数据只有联合国文件，所以通用领域的 WMT22 分数低于留出的联合国句子。
@@ -219,7 +222,7 @@ python scripts/eval_translation.py report --out $E     # 表格在 $E/report.md�
 按相同的 ShareGPT 格式写 `samples.jsonl`（每行一个 JSON 对象，包含 `"id"` 和 `"conversations"`：一个带提示词的 `human`
 轮和一个带回复的 `gpt` 轮），然后在该目录上运行 `prepare_data.py tokenize` 和 `pack`。能放进 2,048 token 行的数据都可以；
 更长的样本按 LLaMA-Factory 的规则截断。如果换 pack 长度或 batch 大小，需要重新确认内存余量（调优配置每个逻辑核约用
-24 GiB 中的 19.2 GiB）。
+24 GiB 中的 20.6 GiB）。
 
 ## 限制
 
@@ -244,8 +247,8 @@ python scripts/eval_translation.py report --out $E     # 表格在 $E/report.md�
 | 路径 | 内容 |
 |---|---|
 | `env.sh` | 目录（`GEMMA_ROOT`）、Neuron venv、LNC、编译缓存、设备锁 |
-| `trainer/` | 训练器：`train.py`（训练循环、指标）、`model.py`（TP、FSDP2、序列 / 词表并行、分块损失、权重加载）、`fused.py`（编译的逐元素区域）、`attention.py`（按 query 切分的 SDPA）、`data.py`（导出 / 打包数据、掩码、损失权重）、`dist_utils.py`、`checkpoint.py`（续训、HF 导出）、`isolation_check.py`、`verify_export.py`、`run_neuron.sh`、`tests/` |
-| `scripts/` | `check_host.sh`、`install_deps.sh`、`download_model.sh`、`verify_model.py`、`extract_text_checkpoint.py`、`prepare_data.py`、`llamafactory/`、`train.sh`、`run_report.py`（以及 `monitor_memory.py`）、`isolation_check.sh`（以及 `make_small_model.py`、`export_samples.py`）、`eval_translation.py` |
+| `trainer/` | 训练器：`train.py`（训练循环、指标）、`model.py`（TP、FSDP2、序列 / 词表并行、分块损失、权重加载）、`fused.py`（编译的逐元素区域）、`attention.py`（按 query 切分的 SDPA）、`varlen_attn.py`（NKI 注意力反向 kernel）、`data.py`（导出 / 打包数据、掩码、损失权重）、`dist_utils.py`、`checkpoint.py`（续训、HF 导出）、`isolation_check.py`、`verify_export.py`、`run_neuron.sh`、`tests/` |
+| `scripts/` | `check_host.sh`、`install_deps.sh`、`download_model.sh`、`verify_model.py`、`extract_text_checkpoint.py`、`prepare_data.py`、`llamafactory/`、`train.sh`、`run_report.py`（以及 `monitor_memory.py`）、`isolation_check.sh`（以及 `make_small_model.py`、`export_samples.py`）、`kernel_check.sh`（以及 `kernel_check.py`）、`eval_translation.py` |
 | `docs/` | `configuration.md`（全部选项）、`correctness.md`（训练的内容和检查方法） |
 | `results/` | 本仓库的实测结果 |
 
@@ -257,15 +260,20 @@ Junczys-Dowmunt 和 Pouliquen，[The United Nations Parallel Corpus v1.0](https:
 
 ## 进一步优化
 
-还有优化空间。下面的方向是根据该配置的 profile 估算的，没有实测；每一项按表中幅度改变步时间，收益是相乘而不是相加（第三项和
-第四项有重叠）。
+本版已经完成的（都包含在 `--config final` 里，见 [docs/configuration.md](docs/configuration.md)）：
 
-| 方向 | 预期变化 | 工作量 | 说明 |
-|---|---|---|---|
-| 小项：激活检查点中保留注意力输出、编译损失中的逐元素部分、预先计算掩码 | -2% 到 -3% | 约 1 天 | 风险低 |
-| 注意力 kernel：一个 FP32 级累加、跳过被掩码块的 NKI flash-attention kernel（打包行中对角块以外大部分是空的） | -8% 到 -12% | 3-5 天 | kernel 开发；需重跑隔离检查 |
-| 通信与计算重叠：TP 通信与矩阵乘重叠、FSDP 预取和 bucket 大小 | -5% 到 -8% | 2-4 天 | 归约顺序会变；需重新检查一致性 |
-| 整层编译：矩阵乘、投影和通信放进一个编译图 | -8% 到 -15% | 4-7 天 | 风险较高：编译时间、内存、FSDP2/DTensor 支持 |
-| FP8 矩阵乘 | 再 -15% 到 -20% | 3-5 天 | **会改变数值精度**：需单独验证收敛和质量 |
+| 方向 | 做了什么 |
+|---|---|
+| 小项 | 前向的注意力输出留给激活检查点的重计算使用、编译损失中的逐元素部分、在设备上构造掩码；另外：lm_head 和损失只算含监督位置的分块、反向之后不再等待设备、冻结 Python 垃圾回收、最后 2 层不做重计算 |
+| 注意力 kernel | 一个 FP32 累加、只访问打包样本内部块的 NKI 注意力反向 kernel；前向仍是 SDPA |
 
-前四项都做完后，步时间估计约为现在的 0.74 倍（约 0.67 到 0.84 倍之间）。更新的 Neuron SDK 也可能有帮助；升级后要重跑检查。
+还有优化空间。下面各方向的收益没有在当前配置上实测：
+
+| 方向 | 工作量 | 说明 |
+|---|---|---|
+| 注意力前向 kernel：前向也跳过被掩码的块（SDPA 仍对每一行计算完整的因果注意力） | 3-5 天 | kernel 开发；数值要与 SDPA 前向保持接近；需重跑隔离检查和 kernel 检查 |
+| 通信与计算重叠：TP 通信与矩阵乘重叠、FSDP 预取和 bucket 大小 | 2-4 天 | 归约顺序会变；需重新检查一致性 |
+| 整层编译：矩阵乘、投影和通信放进一个编译图 | 4-7 天 | 风险较高：编译时间、内存、FSDP2/DTensor 支持 |
+| FP8 矩阵乘 | 3-5 天 | **会改变数值精度**：需单独验证收敛和质量 |
+
+更新的 Neuron SDK 也可能有帮助；升级后要重跑检查。

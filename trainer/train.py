@@ -36,6 +36,7 @@ import time
 T_START = time.time()
 
 import argparse  # noqa: E402
+import gc  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
@@ -48,7 +49,7 @@ import torch.distributed as dist  # noqa: E402
 
 from .checkpoint import dump_full, export_hf, load_checkpoint, save_checkpoint  # noqa: E402
 from .data import (ExportRows, PackedDataset, attention_masks, file_sha256, load_export,  # noqa: E402
-                   loss_weights_from_counts, pack_samples, rows_batch)
+                   loss_weights_from_counts, pack_samples, qsplit_bias_masks, rows_batch, supervised_rows)
 from .dist_utils import (ALLOC_COUNTERS, alloc_counters, clip_grad_norm, device_sync, gather_floats,  # noqa: E402
                          init_distributed, make_mesh, mem_stats, reset_peak, sync_tp_replicated_grads)
 from .fused import parse_parts  # noqa: E402
@@ -95,11 +96,18 @@ def parse_args(argv=None):
                    help="sample (default): mean of per-sample token means over the step's samples; "
                         "token: mean over all supervised tokens of the step")
     p.add_argument("--loss_chunk", type=int, default=256, help="positions per lm_head + cross-entropy chunk")
+    p.add_argument("--loss_supervised_only", type=int, default=0, choices=[0, 1],
+                   help="1 (needs --sequence_parallel 1 --vocab_parallel 1): lm_head + cross-entropy only on the loss "
+                        "chunks that hold supervised positions (each TP rank's positions reordered supervised-first; "
+                        "chunk shapes unchanged); 0 (default): every position")
     p.add_argument("--master_dtype", default="fp32", choices=["fp32", "fp64"])
     p.add_argument("--no_mixed_precision", action="store_true", help="compute in master dtype instead of bf16")
     p.add_argument("--attn", default="sdpa", choices=["sdpa", "eager"],
                    help="sdpa (default, explicit bool masks); eager (additive masks)")
     p.add_argument("--no_act_ckpt", action="store_true", help="disable activation checkpointing")
+    p.add_argument("--act_ckpt_skip", type=int, default=0,
+                   help="selective activation checkpointing: the last N decoder layers keep their activations instead "
+                        "of recomputing them in backward; 0 (default): every layer checkpointed")
     p.add_argument("--layer_reshard_keep", type=int, default=0,
                    help="FSDP: the last N decoder layers keep their gathered params after forward "
                         "(reshard_after_forward=False, no all-gather again in backward); 0 (default): all reshard")
@@ -117,11 +125,31 @@ def parse_args(argv=None):
                    help="1: with --attn sdpa, queries of the first half of each row against the first-half keys only "
                         "and the second half against all keys (exact under the causal masks; trainer/attention.py); "
                         "0 (default): one SDPA call")
+    p.add_argument("--attn_recompute_cache", type=int, default=0, choices=[0, 1],
+                   help="1 (needs --sdpa_qsplit 1 and activation checkpointing): keep each layer's attention output "
+                        "(and logsumexp) of the forward for the checkpoint recompute instead of running attention "
+                        "again (same aten ops and values; persistent buffers of about 30 MB per layer and core); "
+                        "0 (default): recompute")
+    p.add_argument("--masks_on_device", type=int, default=0, choices=[0, 1],
+                   help="1 (needs --attn sdpa --sdpa_qsplit 1): copy the segment ids to the device and build the masks "
+                        "there once per micro-batch, already in the additive form of both query halves that the SDPA "
+                        "op receives (trainer.data.qsplit_bias_masks; same values); 0 (default): bool masks built "
+                        "on the host, copied, and converted in every SDPA call")
+    p.add_argument("--attn_bwd", default="sdpa", choices=["sdpa", "varlen"],
+                   help="varlen (needs --attn sdpa --sdpa_qsplit 1 --attn_recompute_cache 1 --masks_on_device 1): the "
+                        "same SDPA forward, the attention backward by the NKI varlen kernels (only the tiles inside a "
+                        "packed sample, FP32-level internals; trainer/varlen_attn.py) from the cached (out, lse), "
+                        "their per-sample key bounds built on the host per micro-batch (in the --prefetch_batch "
+                        "thread) and uploaded once per micro-batch; sdpa (default): the SDPA backward")
     p.add_argument("--compile_layers", default="",
                    help="comma list of decoder-layer parts whose element-wise ops run as torch.compile regions "
                         "(trainer/fused.py): norm (RMSNorms + residual adds, final norm), qk (q/k norm + RoPE), "
                         "act (gelu_tanh(gate) * up), norm2 / act2 (larger regions instead of norm / act); empty "
                         "(default): all eager")
+    p.add_argument("--compile_loss", type=int, default=0, choices=[0, 1],
+                   help="1 (needs --vocab_parallel 1): the vocab-parallel cross-entropy's element-wise chains (cast, "
+                        "row max, exp, target logit, logits gradient) as torch.compile regions (trainer/fused.py "
+                        "FusedLoss, backend as --compile_backend); 0 (default): eager")
     p.add_argument("--compile_backend", default="auto", choices=["auto", "neuron", "aot_eager", "eager"],
                    help="torch.compile backend for --compile_layers: auto = neuron on the device, aot_eager on CPU; "
                         "eager = the same functions uncompiled (tests)")
@@ -129,6 +157,25 @@ def parse_args(argv=None):
                    help="1: a background thread builds the next step's CPU batches and attention masks (same "
                         "functions and values) while the current step runs; host-to-device copies stay on the main "
                         "thread; 0 (default): built in the step loop")
+    p.add_argument("--fb_sync", type=int, default=1, choices=[0, 1],
+                   help="1 (default): wait for the device after the micro-batch loop (fwd_bwd_time_s = forward + "
+                        "backward on the device); 0: no wait, the host queues the gradient sync, clipping and AdamW "
+                        "while backward still runs (fwd_bwd_time_s is then the host's enqueue time; the step still "
+                        "ends with the .item() sync, so wall_time_s keeps its meaning)")
+    p.add_argument("--gc_mode", default="auto", choices=["auto", "step", "freeze"],
+                   help="host Python garbage collector (no device arithmetic changes): auto (default): CPython's "
+                        "automatic collections, whenever its allocation counters say so (a full collection scans "
+                        "every tracked object of the process, on each rank at its own time); step: before the "
+                        "training loop and after steps 1 and 2 (compile-time objects) gc.collect() + gc.freeze() "
+                        "(those objects are never scanned again), automatic collection off, and one gc.collect() "
+                        "per step after the host has queued the step, just before the step's .item() sync (while "
+                        "the device runs); freeze: the same collect + freeze points (before the loop, after steps 1 "
+                        "and 2), automatic collection stays on (full collections then scan only the objects created "
+                        "after the last freeze)")
+    p.add_argument("--gc_trace", type=int, default=0, choices=[0, 1],
+                   help="1 (diagnostic): every rank writes its garbage collections (generation, start epoch, "
+                        "duration, objects collected, step, forced by --gc_mode step or automatic) to "
+                        "<output_dir>/gc_trace/rank<r>.jsonl at the end; 0 (default): none")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--save_steps", default="", help="comma list of steps after which to save a resume checkpoint")
     p.add_argument("--ckpt_dir", default=None, help="resume checkpoints go to <ckpt_dir>/step_<n>")
@@ -225,7 +272,12 @@ def main(argv=None):
                         loss_chunk=args.loss_chunk, use_fsdp=use_fsdp, device=device,
                         sequence_parallel=bool(args.sequence_parallel), compile_layers=compile_parts,
                         compile_backend=compile_backend, vocab_parallel=bool(args.vocab_parallel),
-                        sdpa_qsplit=bool(args.sdpa_qsplit), layer_reshard_keep=args.layer_reshard_keep)
+                        sdpa_qsplit=bool(args.sdpa_qsplit), layer_reshard_keep=args.layer_reshard_keep,
+                        attn_recompute_cache=bool(args.attn_recompute_cache), compile_loss=bool(args.compile_loss),
+                        attn_bwd=args.attn_bwd, act_ckpt_skip=args.act_ckpt_skip)
+    if args.act_ckpt_skip:
+        log(f"activation checkpointing: {sum(bool(m.gradient_checkpointing) for m in model.model.layers)} of "
+            f"{len(model.model.layers)} decoder layers")
     t_built = time.time()
     n_loaded = load_weights(model, args.model_dir, mesh, use_fsdp, config)
     root_rs = None
@@ -246,8 +298,29 @@ def main(argv=None):
     if args.vocab_parallel:
         log(f"vocab_parallel: tied embedding / lm_head split over tp {tp}: {config.vocab_size // tp} vocab rows per TP "
             f"rank, vocab-parallel lookup and cross-entropy")
+    if args.loss_supervised_only and not (args.sequence_parallel and args.vocab_parallel):
+        raise ValueError("--loss_supervised_only 1 needs --sequence_parallel 1 --vocab_parallel 1")
+    if args.loss_supervised_only:
+        log(f"loss_supervised_only: lm_head + cross-entropy only on the {args.loss_chunk}-position chunks that hold "
+            f"supervised positions (positions reordered supervised-first per TP rank)")
     if args.sdpa_qsplit:
         log("sdpa_qsplit: SDPA in two query halves per row (first half against the first-half keys only)")
+    if args.attn_recompute_cache:
+        log("attn_recompute_cache: attention outputs of the forward kept for the checkpoint recompute")
+    if args.masks_on_device and not (args.attn == "sdpa" and args.sdpa_qsplit):
+        raise ValueError("--masks_on_device 1 needs --attn sdpa --sdpa_qsplit 1")
+    if args.masks_on_device:
+        log(f"masks_on_device: masks built on the device per micro-batch in the additive {compute_dtype} form of "
+            f"both query halves")
+    if args.attn_bwd == "varlen":
+        if not (args.attn == "sdpa" and args.sdpa_qsplit and args.attn_recompute_cache and args.masks_on_device):
+            raise ValueError("--attn_bwd varlen needs --attn sdpa --sdpa_qsplit 1 --attn_recompute_cache 1 "
+                             "--masks_on_device 1")
+        from .varlen_attn import build_bounds, mask_pairs
+        log(f"attn_bwd varlen: attention backward by the NKI varlen kernels from the cached (out, lse); key bounds "
+            f"built on the host per micro-batch ({compute_dtype} kernels), uploaded once per micro-batch")
+    if args.compile_loss:
+        log(f"compile_loss: vocab-parallel cross-entropy element-wise regions compiled (backend {compile_backend})")
     if compile_parts:
         log(f"compile_layers: {','.join(compile_parts)} of every decoder layer as torch.compile regions "
             f"(backend {compile_backend}, fullgraph, static shapes)")
@@ -339,13 +412,29 @@ def main(argv=None):
         mb_rows = [list(zip(rows.samples(row0 + i), weights[i])) if i < n_real else [] for i in idx]
         return idx, mb_rows, rows_batch(mb_rows, row_len, config.pad_token_id)
 
+    def host_masks(b):
+        if args.attn_bwd == "varlen":  # the backward's key bounds and their tables, on the CPU
+            return build_bounds(b.segment_ids, config.sliding_window, compute_dtype)
+        return None if args.masks_on_device else attention_masks(b.segment_ids, config.sliding_window, mask_dtype)
+
+    def device_masks(b, masks):
+        if args.masks_on_device:
+            qsplit = qsplit_bias_masks(b.segment_ids.to(device), config.sliding_window, compute_dtype)
+            if args.attn_bwd == "varlen":  # {layer type: MaskPair}; uploads the bounds tables
+                return mask_pairs(qsplit, masks, b.segment_ids)
+            return qsplit
+        return {k: v.to(device) for k, v in masks.items()}
+
+    def loss_rows_of(b):
+        return supervised_rows(b.shift_labels, tp, args.loss_chunk) if args.loss_supervised_only else None
+
     def host_step(row0):
         """--prefetch_batch: everything step_rows / micro_rows / attention_masks build for one step, on the CPU."""
         real, counts, weights = step_rows(row0)
         mbs = []
         for m0 in micro_starts:
             idx, mb_rows, b = micro_rows(row0, len(real), weights, m0)
-            mbs.append((idx, mb_rows, b, attention_masks(b.segment_ids, config.sliding_window, mask_dtype)))
+            mbs.append((idx, mb_rows, b, host_masks(b), loss_rows_of(b)))
         return row0, real, counts, weights, mbs
 
     prefetch = None
@@ -354,6 +443,35 @@ def main(argv=None):
 
         prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch_batch")
     pending = None
+
+    gc_events, gc_state = [], {"step": 0, "forced": False, "t0": 0.0}
+    if args.gc_trace:
+        def gc_cb(phase, info):
+            if phase == "start":
+                gc_state["t0"] = time.time()
+            else:
+                gc_events.append({"step": gc_state["step"], "gen": info["generation"], "start_epoch": gc_state["t0"],
+                                  "dur_s": time.time() - gc_state["t0"], "collected": info["collected"],
+                                  "forced": gc_state["forced"]})
+        gc.callbacks.append(gc_cb)
+
+    def gc_step(freeze):
+        """--gc_mode step / freeze: one full collection (and optionally freezing the survivors) at a fixed point."""
+        gc_state["forced"] = True
+        gc.collect()
+        gc_state["forced"] = False
+        if freeze:
+            gc.freeze()
+
+    if args.gc_mode == "step":
+        gc_step(freeze=True)
+        gc.disable()
+        log(f"gc_mode step: automatic collection off, {gc.get_freeze_count()} setup objects frozen; one collection "
+            f"per step before the .item() sync, survivors frozen after steps 1 and 2")
+    elif args.gc_mode == "freeze":
+        gc_step(freeze=True)
+        log(f"gc_mode freeze: {gc.get_freeze_count()} setup objects frozen; automatic collection on; collect + "
+            f"freeze again after steps 1 and 2")
 
     t_loop = t_prev = time.time()  # continuous timing: step k's wall window is (end of step k-1, end of step k]
     for step in range(step0, max_steps):
@@ -366,13 +484,14 @@ def main(argv=None):
         else:
             real, counts, weights = step_rows(row0)
         n_real = len(real)
+        gc_state["step"] = step + 1
         dump_b = [] if step + 1 in dump_batch_steps and tp_rank == 0 else None
         reset_peak(device)
         t0 = time.time()
         acc = torch.zeros(2, dtype=acc_dtype, device=device)
         for j, m0 in enumerate(micro_starts):
             if prefetch is not None:
-                idx, mb_rows, b, masks = mbs[j]
+                idx, mb_rows, b, masks, lrows = mbs[j]
             else:
                 idx, mb_rows, b = micro_rows(row0, n_real, weights, m0)
             if dump_b is not None:
@@ -380,20 +499,23 @@ def main(argv=None):
                                "sample_ids": [[s.sid for s, _ in r] for r in mb_rows],
                                "sample_idx": [[s.idx for s, _ in r] for r in mb_rows], "batch": vars(b)})
             if prefetch is None:
-                masks = attention_masks(b.segment_ids, config.sliding_window, mask_dtype)
+                masks = host_masks(b)
+                lrows = loss_rows_of(b)
             out = model(
                 input_ids=b.input_ids.to(device),
-                attention_mask={k: v.to(device) for k, v in masks.items()},
+                attention_mask=device_masks(b, masks),
                 position_ids=b.position_ids.to(device),
                 shift_labels=b.shift_labels.to(device),
                 loss_weights=b.loss_weights.to(device=device, dtype=acc_dtype),
+                **({} if lrows is None else {"loss_rows": lrows.to(device)}),
             )
             # FSDP averages gradients over dp ranks; the loss weights already normalize over the whole step.
             # (sequence_parallel: each TP rank backpropagates the partial loss of its tokens; the TP collectives in
             # the layers combine the gradients. With vocab_parallel too, every TP rank holds the full micro-batch loss.)
             (out[0] * dp).backward()
             acc += out.detach().to(acc_dtype)
-        device_sync(device)
+        if args.fb_sync:
+            device_sync(device)
         t_fb = time.time()
         if use_fsdp:
             sync_tp_replicated_grads(model, mesh, bool(args.sequence_parallel), args.grad_post_impl)
@@ -406,6 +528,8 @@ def main(argv=None):
             # (sequence_parallel with vocab_parallel: the loss is replicated over TP again, DP groups only)
             sp_partial = args.sequence_parallel and not args.vocab_parallel
             dist.all_reduce(acc, group=None if sp_partial else dp_group)
+        if args.gc_mode == "step" or (args.gc_mode == "freeze" and step - step0 < 2):
+            gc_step(freeze=step - step0 < 2)
         loss, loss_sum, gn, cf = acc[0].item(), acc[1].item(), norm.item(), coef.item()  # .item() syncs the device
         t1 = time.time()
         cursor += n_real
@@ -460,6 +584,12 @@ def main(argv=None):
             log(f"saved resume checkpoint step_{step + 1} in {time.time() - ts:.1f}s")
     if prefetch is not None:
         prefetch.shutdown()
+    if args.gc_trace:
+        gc.callbacks.remove(gc_cb)
+        (out_dir / "gc_trace").mkdir(parents=True, exist_ok=True)
+        with open(out_dir / "gc_trace" / f"rank{rank}.jsonl", "w") as f:
+            for e in gc_events:
+                f.write(json.dumps(e) + "\n")
 
     t_export = None
     if args.export_hf:

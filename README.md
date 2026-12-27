@@ -38,13 +38,15 @@ checks → train → evaluate.
   (block-diagonal causal mask, positions restarting at 0, 1,024-token sliding window on the local layers), so a
   packed sample trains exactly like the sample alone.
 - **Parallelism**: 64 ranks = 16 FSDP2 shards x 4 tensor-parallel ranks, plus sequence parallelism and a
-  vocabulary-parallel embedding / loss; small `torch.compile` regions for the element-wise work. Details:
-  [docs/configuration.md](docs/configuration.md).
-- **Speed** on the default data (measured, see [Results](#results)): 6.96 s per step,
-  13,062 supervised tokens/s, 4.7x faster than the same training without the tuning options; one epoch of
-  400,000 samples takes 18 minutes.
-- **Checks**: CPU tests against an unsharded float64 reference, a device check of the sample isolation, and a
-  token-by-token comparison with LLaMA-Factory's preprocessing ([docs/correctness.md](docs/correctness.md)).
+  vocabulary-parallel embedding / loss; small `torch.compile` regions for the element-wise work.
+- **Attention backward kernel**: a custom NKI kernel computes the attention backward only on the 128 x 128 tiles
+  inside each packed sample (the forward stays PyTorch SDPA). Details: [docs/configuration.md](docs/configuration.md).
+- **Speed** on the default data (measured, see [Results](#results)): 5.64 s per step,
+  16,480 supervised tokens/s, 5.8x faster than the same training without the tuning options; one epoch of
+  400,000 samples takes 15 minutes.
+- **Checks**: CPU tests against an unsharded float64 reference, device checks of the sample isolation and of the
+  attention backward kernel against an FP64 reference, and a token-by-token comparison with LLaMA-Factory's
+  preprocessing ([docs/correctness.md](docs/correctness.md)).
 
 ## Prerequisites
 
@@ -149,8 +151,9 @@ python scripts/prepare_data.py compare $DATA_DIR/tokens $DATA_DIR/tokens_lf     
 ## Step 4. Checks (optional)
 
 ```bash
-bash trainer/tests/run_cpu_tests.sh     # 88 CPU tests, about 10 minutes
-bash scripts/isolation_check.sh         # sample isolation on the device, about 2 minutes; ISOLATION CHECK PASS
+bash trainer/tests/run_cpu_tests.sh     # 139 CPU tests, about 16 minutes
+bash scripts/isolation_check.sh         # sample isolation on the device, about 1 minute; ISOLATION CHECK PASS
+bash scripts/kernel_check.sh            # attention backward kernel vs FP64, about 1 minute; KERNEL CHECK PASS
 ```
 
 What they check: [docs/correctness.md](docs/correctness.md).
@@ -164,7 +167,7 @@ tail -f $LOGS_DIR/run1.log | grep --line-buffered '] step '     # one line per s
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--config final \| baseline` | `final` | tuned configuration, or the same training without the tuning options |
+| `--config final \| baseline` | `final` | tuned configuration, or the same training without the tuning options; `-- --attn_bwd sdpa` runs `final` with the SDPA attention backward instead of the custom kernel |
 | `--steps N` | `-1` | optimizer steps; `-1` = one epoch (the last, partial step is filled with empty rows that carry no loss) |
 | `--export` | off | write the trained weights as a HF `Gemma3ForCausalLM` checkpoint to `$RUNS_DIR/<name>/hf` |
 | `--name`, `--data`, `--model`, `--cache` | | run name, packed data, text checkpoint, compile cache directory |
@@ -173,12 +176,12 @@ tail -f $LOGS_DIR/run1.log | grep --line-buffered '] step '     # one line per s
 Log line per step (the loss of that step alone, not an interval mean):
 
 ```
-[02:57:31] step 105/105 loss 0.702759 (token mean 0.702759) grad_norm 0.852888 clip 1.0000 6.9s wall 6.94s peak/core 13.14 GiB
+[08:31:06] step 105/105 loss 0.704170 (token mean 0.704170) grad_norm 0.893809 clip 1.0000 5.6s wall 5.62s peak/core 15.67 GiB
 ```
 
 Outputs in `$RUNS_DIR/<name>`: `metrics.jsonl` (every step: loss, gradient norm, token counts, times),
 `summary.json`, `report.md` (throughput, step times, device memory), `launch_info.txt`, and `hf/` with `--export`.
-The first run of a configuration compiles its graphs (about 74 seconds inside the first step); later runs reuse the
+The first run of a configuration compiles its graphs (about 84 seconds inside the first step); later runs reuse the
 compile cache.
 
 ## Step 6. Evaluate
@@ -191,7 +194,7 @@ python scripts/eval_translation.py report --out $E     # table in $E/report.md, 
 ```
 
 The evaluation runs on the CPU (BF16, greedy decoding, 32 threads) with the training prompt; with the defaults it
-takes about 12 minutes for the fine-tuned model and 18 minutes for the base model:
+takes about 11 minutes for the fine-tuned model and 18 minutes for the base model:
 
 - **held-out**: pairs of the training corpus that are not in the training samples (`heldout.jsonl`): teacher-forced
   loss and translations;
@@ -211,14 +214,14 @@ per-step log: [results/](results/README.md).
 
 | | `--config final` (tuned) | `--config baseline` |
 |---|---:|---:|
-| Step time, median (s) | 6.96 | 33.34 |
-| Supervised tokens/s | 13,062 | 2,793 |
-| Non-padding tokens/s | 32,126 | 6,896 |
-| Device memory peak per logical core (GiB, of 24) | 19.2 | 18.5 |
-| One epoch (150 steps, 400,000 samples) | 17.7 min | about 83 min (from 20 steps) |
+| Step time, median (s) | 5.64 | 32.86 |
+| Supervised tokens/s | 16,480 | 2,835 |
+| Non-padding tokens/s | 40,532 | 7,000 |
+| Device memory peak per logical core (GiB, of 24) | 20.6 | 18.5 |
+| One epoch (150 steps, 400,000 samples) | 14.2 min | about 82 min (from 20 steps) |
 
-Over the same steps 6-20 the tuned configuration is 4.7x faster. Compilation adds about 74 s to the first step of
-the first run of a configuration (92 s with an empty cache against 18 s with the cache). Two runs with the same data
+Over the same steps 6-20 the tuned configuration is 5.8x faster. Compilation adds about 84 s to the first step of
+the first run of a configuration (99 s with an empty cache against 15 s with the cache). Two runs with the same data
 gave bitwise identical loss and gradient norm at every step, and so did a fresh clone that prepared its data and
 extracted the text checkpoint again.
 
@@ -228,7 +231,7 @@ and direction; held-out loss over 200 + 200 held-out pairs):
 | Model | Held-out loss | Held-out en→zh | Held-out zh→en | WMT22 en→zh | WMT22 zh→en |
 |---|---:|---:|---:|---:|---:|
 | Base (`gemma-3-12b-pt` text model) | 1.479 | 1.0 / 2.3 | 9.4 / 23.3 | 1.1 / 3.0 | 3.2 / 14.7 |
-| Fine-tuned, one epoch | 0.720 | 53.9 / 49.8 | 47.7 / 70.2 | 42.3 / 37.1 | 21.1 / 47.7 |
+| Fine-tuned, one epoch | 0.721 | 53.9 / 49.9 | 48.0 / 70.4 | 42.9 / 37.7 | 21.6 / 48.3 |
 
 BLEU / chrF (sacrebleu). The base model is a pre-trained model: with this prompt it mostly repeats the prompt and runs
 to the token cap (it stopped at `<end_of_turn>` in 26 of 400 cases); the fine-tuned model stopped in all 400. The
@@ -241,7 +244,7 @@ Write `samples.jsonl` in the same ShareGPT format (one JSON object per line with
 a `human` turn with the prompt and a `gpt` turn with the response), then run `prepare_data.py tokenize` and `pack`
 on that directory. Anything that fits the 2,048-token rows works; longer samples are truncated with LLaMA-Factory's
 rule. For other pack lengths or batch sizes the memory headroom has to be checked again (the tuned configuration uses
-about 19.2 GiB of the 24 GiB per logical core).
+about 20.6 GiB of the 24 GiB per logical core).
 
 ## Limitations
 
@@ -267,8 +270,8 @@ about 19.2 GiB of the 24 GiB per logical core).
 | Path | Content |
 |---|---|
 | `env.sh` | directories (`GEMMA_ROOT`), Neuron venv, LNC, compile caches, device lock |
-| `trainer/` | the trainer: `train.py` (loop, metrics), `model.py` (TP, FSDP2, sequence / vocabulary parallel, chunked loss, weight loading), `fused.py` (compiled element-wise regions), `attention.py` (query-split SDPA), `data.py` (export / packed data, masks, loss weights), `dist_utils.py`, `checkpoint.py` (resume, HF export), `isolation_check.py`, `verify_export.py`, `run_neuron.sh`, `tests/` |
-| `scripts/` | `check_host.sh`, `install_deps.sh`, `download_model.sh`, `verify_model.py`, `extract_text_checkpoint.py`, `prepare_data.py`, `llamafactory/`, `train.sh`, `run_report.py` (with `monitor_memory.py`), `isolation_check.sh` (with `make_small_model.py`, `export_samples.py`), `eval_translation.py` |
+| `trainer/` | the trainer: `train.py` (loop, metrics), `model.py` (TP, FSDP2, sequence / vocabulary parallel, chunked loss, weight loading), `fused.py` (compiled element-wise regions), `attention.py` (query-split SDPA), `varlen_attn.py` (NKI attention backward kernel), `data.py` (export / packed data, masks, loss weights), `dist_utils.py`, `checkpoint.py` (resume, HF export), `isolation_check.py`, `verify_export.py`, `run_neuron.sh`, `tests/` |
+| `scripts/` | `check_host.sh`, `install_deps.sh`, `download_model.sh`, `verify_model.py`, `extract_text_checkpoint.py`, `prepare_data.py`, `llamafactory/`, `train.sh`, `run_report.py` (with `monitor_memory.py`), `isolation_check.sh` (with `make_small_model.py`, `export_samples.py`), `kernel_check.sh` (with `kernel_check.py`), `eval_translation.py` |
 | `docs/` | `configuration.md` (every option), `correctness.md` (what is trained and how it is checked) |
 | `results/` | measured results of this repository |
 
@@ -281,16 +284,20 @@ United Nations without warranty; cite Ziemski, Junczys-Dowmunt and Pouliquen,
 
 ## Further optimization
 
-There is more headroom. The directions below are estimates from profiles of this configuration, not measured;
-each one changes the step time by the amount shown, and gains multiply rather than add (the third and fourth overlap).
+Done in this version (part of `--config final`, see [docs/configuration.md](docs/configuration.md)):
 
-| Direction | Expected change | Effort | Notes |
-|---|---|---|---|
-| Small items: keep attention outputs in activation checkpointing, compile the element-wise parts of the loss, precompute the masks | -2% to -3% | about 1 day | low risk |
-| Attention kernel: an NKI flash-attention kernel with FP32-level accumulation that skips masked blocks (packed rows are mostly empty outside the diagonal blocks) | -8% to -12% | 3-5 days | kernel work; re-run the isolation check |
-| Collective/compute overlap: TP collectives overlapped with matmuls, FSDP prefetch and bucket sizes | -5% to -8% | 2-4 days | reduction order changes; re-check parity |
-| Whole-layer compilation: matmuls, projections and collectives in one compiled graph | -8% to -15% | 4-7 days | higher risk: compile time, memory, FSDP2/DTensor support |
-| FP8 matmuls | another -15% to -20% | 3-5 days | **changes the numerical precision**: validate convergence and quality separately |
+| Direction | What was done |
+|---|---|
+| Small items | the attention output of the forward is kept for the activation-checkpoint recompute, the element-wise parts of the loss are compiled, the masks are built on the device; also lm_head and loss only on the chunks with supervised positions, no device wait after the backward, frozen garbage collection, no recompute in the last 2 layers |
+| Attention kernel | an NKI attention backward kernel with FP32 accumulation that visits only the tiles inside packed samples; the forward is still SDPA |
 
-With the first four done, the step time is estimated at about 0.74x of today's (between about 0.67x and 0.84x). A
-newer Neuron SDK may also help; re-run the checks after upgrading.
+There is more headroom. The gains of the directions below are not measured for this configuration:
+
+| Direction | Effort | Notes |
+|---|---|---|
+| Attention forward kernel: skip the masked tiles in the forward as well (SDPA still computes the dense causal attention of every row) | 3-5 days | kernel work; its numerics must stay close to the SDPA forward; re-run the isolation and kernel checks |
+| Collective/compute overlap: TP collectives overlapped with matmuls, FSDP prefetch and bucket sizes | 2-4 days | reduction order changes; re-check parity |
+| Whole-layer compilation: matmuls, projections and collectives in one compiled graph | 4-7 days | higher risk: compile time, memory, FSDP2/DTensor support |
+| FP8 matmuls | 3-5 days | **changes the numerical precision**: validate convergence and quality separately |
+
+A newer Neuron SDK may also help; re-run the checks after upgrading.

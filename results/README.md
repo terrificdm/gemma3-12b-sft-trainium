@@ -43,34 +43,34 @@ Steady window: from step 6 to the last full step; tokens divided by the continuo
 
 | Run | Steps | Step time median / P95 (s) | Supervised tokens/s | Non-padding tokens/s | Device memory peak per logical core / per chip (GiB) |
 |---|---:|---:|---:|---:|---:|
-| `--config final`, run 1 ([report](runs/final-run1.md)) | 105 | 6.968 / 7.737 | 13,054 | 32,135 | 19.19 / 76.01 |
-| `--config final`, run 2 ([report](runs/final-run2.md)) | 105 | 6.963 / 7.658 | 13,027 | 32,069 | 19.19 / 76.01 |
-| `--config final`, one epoch + export ([report](runs/final-epoch.md)) | 150 | 6.962 / 7.685 | 13,062 | 32,126 | 21.23 / 84.22 (export included) |
-| `--config baseline` ([report](runs/baseline-20.md)) | 20 | 33.337 / 33.688 | 2,793 | 6,896 | 18.49 / 72.66 |
+| `--config final`, run 1 ([report](runs/final-run1.md)) | 105 | 5.635 / 5.687 | 16,480 | 40,568 | 20.63 / 81.64 |
+| `--config final`, run 2 ([report](runs/final-run2.md)) | 105 | 5.643 / 5.697 | 16,467 | 40,536 | 20.60 / 81.51 |
+| `--config final`, one epoch + export ([report](runs/final-epoch.md)) | 150 | 5.638 / 5.700 | 16,480 | 40,532 | 22.67 / 89.78 (export included) |
+| `--config baseline` ([report](runs/baseline-20.md)) | 20 | 32.858 / 33.865 | 2,835 | 7,000 | 18.48 / 72.69 |
 
-- **Speed-up of the tuned configuration: 4.7x.** Over the same steps 6-20 (the same rows), the tuned run took
-  106.3 s and the baseline 497.4 s: 13,064 against 2,793 supervised tokens/s.
+- **Speed-up of the tuned configuration: 5.8x.** Over the same steps 6-20 (the same rows), the tuned run took
+  84.5 s and the baseline 490.0 s: 16,437 against 2,835 supervised tokens/s.
 - Device memory is measured with neuron-monitor (24 GiB per logical core, 96 GiB per chip). During training the
-  tuned configuration peaks at 19.2 GiB per logical core; the HF export at the end of the epoch run raises the peak
-  to 21.2 GiB.
+  tuned configuration peaks at 20.6 GiB per logical core; the HF export at the end of the epoch run raises the peak
+  to 22.7 GiB.
 - The baseline is the same training (same data order, loss and optimizer) with none of the tuning options. At step 1
-  (same weights) the two agree to 2.7e-5 in loss and 1.3e-3 in gradient norm; afterwards the BF16 trajectories drift
+  (same weights) the two agree to 2.8e-5 in loss and 1.3e-3 in gradient norm; afterwards the BF16 trajectories drift
   apart (loss within 3% over the 20 steps), as expected for a different reduction order.
 
 ## Time
 
 | Item | Value |
 |---|---|
-| Compilation (first run of a configuration) | first step 92.2 s with an empty compile cache ([report](runs/final-cold.md)), 18.0 s with the cache: about 74 s of compilation |
+| Compilation (first run of a configuration) | first step 98.9 s with an empty compile cache ([report](runs/final-cold.md)), 14.7 s with the cache: about 84 s of compilation |
 | Start-up | torchrun and process-group initialization about 15 s; model build, sharding and weight loading 2-5 s (files in the page cache) |
-| One epoch (150 steps, 400,000 samples) | training loop 1,064 s (17.7 min); whole job 1,119 s (18.7 min) including start-up and the HF export (21.9 s) |
-| Baseline | first step 153.6 s with an empty compile cache; 33.3 s per step, an epoch would take about 83 minutes |
+| One epoch (150 steps, 400,000 samples) | training loop 852 s (14.2 min); whole job 894 s (14.9 min) including start-up and the HF export (19.3 s) |
+| Baseline | first step 151.1 s with an empty compile cache; 32.9 s per step, an epoch would take about 82 minutes |
 
 ## Loss
 
 One epoch with the tuned configuration (lr 1e-5 constant, global batch 112 rows): the training loss of each step is in
-[final-epoch_steps.csv](final-epoch_steps.csv). Mean over steps 1-10: 1.084; over steps 141-150: 0.734. Step 1: 1.1636,
-step 150: 0.7540. No non-finite or skipped steps. The rows are used in the stored pack order, so the per-step loss
+[final-epoch_steps.csv](final-epoch_steps.csv). Mean over steps 1-10: 1.088; over steps 141-150: 0.735. Step 1: 1.1636,
+step 150: 0.7550. No non-finite or skipped steps. The rows are used in the stored pack order, so the per-step loss
 also moves with the content of each step (for example its share of short samples); the held-out loss below is the
 cleaner measure.
 
@@ -87,8 +87,10 @@ cleaner measure.
 
 | Check | Result |
 |---|---|
-| `trainer/tests/run_cpu_tests.sh` | 88 passed in 604 s |
-| `scripts/isolation_check.sh` (107 real samples in 16 packs, 2-layer FP32 model) | packed vs one sample at a time: loss rel. difference 1.0e-7, gradient rel. L2 difference 1.35e-6, cosine 1.000000. Control without isolation: loss 3.1e-2, gradient 0.69, cosine 0.79. ISOLATION CHECK PASS |
+| `trainer/tests/run_cpu_tests.sh` | 139 passed in 960 s |
+| `scripts/isolation_check.sh` (107 real samples in 16 packs, 2-layer FP32 model, the attention of `--config final` with the custom backward kernel) | packed vs one sample at a time: loss rel. difference 1.0e-7, gradient rel. L2 difference 1.37e-6, cosine 1.000000. Control without isolation: loss 3.1e-2, gradient 0.69, cosine 0.79. ISOLATION CHECK PASS |
+| `scripts/isolation_check.sh --config baseline` (the same samples, the default SDPA attention) | packed vs one sample at a time: loss rel. difference 1.0e-7, gradient rel. L2 difference 1.35e-6, cosine 1.000000. Control without isolation: loss 3.1e-2, gradient 0.69, cosine 0.79. ISOLATION CHECK PASS |
+| `scripts/kernel_check.sh` (7 rows x 2,048 tokens, bf16, 2 seeds, full and sliding masks) | relative L2 error against FP64, custom kernel / SDPA backward: dq 2.53e-3 to 2.60e-3 / the same, dk 2.49e-3 to 2.56e-3 / 3.28e-3 to 3.32e-3, dv 1.66e-3 / 2.63e-3 to 2.68e-3; a repeated call bitwise identical. KERNEL CHECK PASS |
 | `prepare_data.py compare` against LLaMA-Factory 0.9.4 (venv built with `scripts/llamafactory/setup_venv.sh`) | RESULT IDENTICAL (offsets, input ids, labels of 400,000 samples) |
 | `scripts/check_host.sh`; `scripts/verify_model.py` (the check at the end of `download_model.sh`) | HOST CHECK PASS; RESULT PASS (17 files, 1,065 tensors) |
 
@@ -101,14 +103,14 @@ Base: the `gemma-3-12b-pt` text model; fine-tuned: the HF export of the one-epoc
 | Model | Held-out loss (en→zh / zh→en / all) | Held-out en→zh | Held-out zh→en | WMT22 en→zh | WMT22 zh→en | Stopped at `<end_of_turn>` |
 |---|---:|---:|---:|---:|---:|---:|
 | Base | 1.745 / 1.240 / 1.479 | 1.0 / 2.3 | 9.4 / 23.3 | 1.1 / 3.0 | 3.2 / 14.7 | 26 / 400 |
-| Fine-tuned | 0.846 / 0.608 / 0.720 | 53.9 / 49.8 | 47.7 / 70.2 | 42.3 / 37.1 | 21.1 / 47.7 | 400 / 400 |
+| Fine-tuned | 0.846 / 0.608 / 0.721 | 53.9 / 49.9 | 48.0 / 70.4 | 42.9 / 37.7 | 21.6 / 48.3 | 400 / 400 |
 
 - The base model is a pre-trained model: with the translation prompt it mostly repeats the prompt or the source and
   runs to the token cap, so its BLEU is near zero. After one epoch every output stops at `<end_of_turn>`.
 - The training data is UN documents only; the WMT22 sets are general domain (conversations, e-commerce, news), so they
   score lower than the held-out UN sentences, most of all Chinese→English.
 - 100 sentences per set and direction is a small sample; treat the scores as a sanity check.
-- Time on the trn2.48xlarge host CPU: 11.4 minutes for the fine-tuned model, 18.3 minutes for the base model (it
+- Time on the trn2.48xlarge host CPU: 11.4 minutes for the fine-tuned model, 17.5 minutes for the base model (it
   always generates up to the cap).
 - Files: [eval/report.md](eval/report.md) (output of `eval_translation.py report`) and
   [eval/samples.md](eval/samples.md) (the first three sentences of each set with both models' outputs).
